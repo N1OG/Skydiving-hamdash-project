@@ -769,6 +769,7 @@ th, td{
 <div class="panel windy">
       <h2>Windy (surface wind)</h2>
       <div class="scroll" style="flex:1; min-height:0;">
+        <div class="badge" id="windyHealth" style="display:none"></div>
         <iframe id="windyFrame" class="embedFrame" loading="lazy" referrerpolicy="no-referrer"></iframe>
       </div>
     </div>
@@ -814,6 +815,11 @@ th, td{
 <script>
   // --- Config ---
   const API = "http://127.0.0.1:8765"; // keep explicit; avoids CORS surprises
+
+  // Each refresh has one initial attempt plus three retries.
+  const MAX_REFRESH_ATTEMPTS = 4;
+  const REFRESH_RETRY_MS = 10000;
+  const VISUAL_TIMEOUT_MS = 20000;
 
   // --- Helpers ---
   function $(id){ return document.getElementById(id); }
@@ -1289,7 +1295,10 @@ th, td{
     for (const lvl of aloftLevels) {
       const ft = Number(lvl.level_ft);
       if (!Number.isFinite(ft)) continue;
-      const diff = Math.abs(ft - exitAlt);
+      // The table's level_ft is AGL; the configured exit altitude is MSL.
+      const msl = lvl.level_ft_msl != null && Number.isFinite(Number(lvl.level_ft_msl))
+        ? Number(lvl.level_ft_msl) : ft + fieldElev;
+      const diff = Math.abs(msl - exitAlt);
       if (bestAbs == null || diff < bestAbs) {
         bestAbs = diff;
         nearestAloft = lvl;
@@ -1338,7 +1347,7 @@ th, td{
       },
       aloft: {
         status: aloft_ok ? 'good' : 'no_go',
-        detail: aloftSpeed == null ? 'Unavailable' : `${Math.round(aloftSpeed)} kt${aloftDir != null ? ` @ ${Math.round(aloftDir)}°` : ''} near ${nearestAloft && Number.isFinite(Number(nearestAloft.level_ft)) ? Math.round(Number(nearestAloft.level_ft)) : exitAlt} ft`,
+        detail: aloftSpeed == null ? 'Unavailable' : `${Math.round(aloftSpeed)} kt${aloftDir != null ? ` @ ${Math.round(aloftDir)}°` : ''} near ${nearestAloft && Number.isFinite(Number(nearestAloft.level_ft)) ? Math.round(Number(nearestAloft.level_ft)) : Math.round(exitAlt - fieldElev)} ft AGL`,
       },
     };
 
@@ -1384,7 +1393,7 @@ th, td{
       surfaceDirFromDeg: hasMetar ? surface.dir_from_deg : null,
       aloftSpeedKt: aloftSpeed,
       aloftDirDeg: aloftDir,
-      aloftLevelFt: nearestAloft && Number.isFinite(Number(nearestAloft.level_ft)) ? Number(nearestAloft.level_ft) : exitAlt,
+      aloftLevelFt: nearestAloft && Number.isFinite(Number(nearestAloft.level_ft)) ? Number(nearestAloft.level_ft) : null,
       minVisibilitySm,
       minCeilingFtAgl: minCeilingLimit,
       maxDensityAlt,
@@ -1450,6 +1459,13 @@ th, td{
       : (res.status === 'caution' ? 'rgba(245,197,66,.45)' : 'rgba(255,77,77,.35)');
 
     setDecisionBreakdownUI(snapshot, res);
+  }
+
+  function weatherFailureText(label, feed){
+    if (feed.retry_pending) {
+      return `${label} RETRYING (${feed.attempt || 1}/${feed.max_attempts || MAX_REFRESH_ATTEMPTS}): ${feed.error || "refresh in progress"}`;
+    }
+    return `${label} FAIL: ${feed.error || "unknown"}`;
   }
 
   function setSurfaceUI(snapshot){
@@ -1521,7 +1537,7 @@ th, td{
 
     const health = ok
       ? `METAR OK (fetched ${metar.fetched_unix ? new Date(metar.fetched_unix*1000).toLocaleTimeString() : "—"})`
-      : `METAR FAIL: ${(metar.error || "unknown")}`;
+      : weatherFailureText("METAR", metar);
     $("metarHealth").textContent = health;
     $("metarHealth").className = "badge " + (ok ? "good" : "bad");
   }
@@ -1534,7 +1550,7 @@ th, td{
   const ok = !!aloft.ok;
   const health = ok
     ? `Aloft OK (valid ${aloft.valid_time_iso || "—"}${aloft.fetched_unix ? ` · fetched ${new Date(aloft.fetched_unix*1000).toLocaleTimeString()}` : ""})`
-    : `Aloft FAIL: ${(aloft.error || "unknown")}`;
+    : weatherFailureText("Aloft", aloft);
   $("aloftHealth").textContent = health;
   $("aloftHealth").className = "badge " + (ok ? "good" : "bad");
 
@@ -1570,57 +1586,77 @@ th, td{
   }
 }
 
-  function setVisualUI(snapshot){
-    const windy = (snapshot && snapshot.windy) ? snapshot.windy : {};
-    const radar = (snapshot && snapshot.radar) ? snapshot.radar : {};
-    const prof  = (snapshot && snapshot.profile) ? snapshot.profile : {};
-
-    // Windy embed — reload when the DZ changes (src changes) or when explicitly
-    // force-reloaded by the timer below. Do not reload on every METAR refresh
-    // since a full iframe reload is expensive and model data only updates ~6h.
-    const wf = $("windyFrame");
-    const src = windy.iframe_src || "";
-    if (wf){
-      if (src && wf.getAttribute("src") !== src){
-        wf.setAttribute("src", src);
+  // A reload cycle belongs to a single pane and URL. Older retry timers
+  // cannot overwrite a new DZ or a newer scheduled/manual refresh.
+  const visualCycles = {radar: 0, windy: 0};
+  let currentWindyUrl = "";
+  function loadVisualPane(kind, url, label){
+    const el = $(kind === "radar" ? "radarImg" : "windyFrame");
+    const health = $(kind === "radar" ? "radarText" : "windyHealth");
+    if (!el || !health) return;
+    const cycle = ++visualCycles[kind];
+    function report(message, ok){
+      health.textContent = (label ? label + " · " : "") + message;
+      health.className = "badge " + (ok ? "good" : "bad");
+      if (kind === "windy") health.style.display = ok ? "none" : "";
+    }
+    if (!url){
+      el.removeAttribute("src");
+      report("Unavailable", false);
+      return;
+    }
+    function attempt(n){
+      if (cycle !== visualCycles[kind]) return;
+      report(`Loading (${n}/${MAX_REFRESH_ATTEMPTS})`, false);
+      let settled = false;
+      let timeout;
+      function finish(ok){
+        if (settled || cycle !== visualCycles[kind]) return;
+        settled = true;
+        window.clearTimeout(timeout);
+        el.onload = null;
+        el.onerror = null;
+        if (ok){
+          // An iframe load event does not prove its cross-origin map rendered.
+          report(kind === "radar" ? "Radar OK" : "Embed loaded", true);
+          return;
+        }
+        el.removeAttribute("src");
+        if (n < MAX_REFRESH_ATTEMPTS){
+          report(`Retrying (${n}/${MAX_REFRESH_ATTEMPTS})`, false);
+          window.setTimeout(() => attempt(n + 1), REFRESH_RETRY_MS);
+        } else {
+          report(`FAIL after ${MAX_REFRESH_ATTEMPTS} attempts`, false);
+        }
       }
-      if (!src){
-        wf.removeAttribute("src");
-      }
+      el.onload = () => finish(true);
+      el.onerror = () => finish(false);
+      timeout = window.setTimeout(() => finish(false), VISUAL_TIMEOUT_MS);
+      // Cache-bust only radar; Windy is a cross-origin embed, not a GIF.
+      el.src = kind === "radar"
+        ? url + (url.includes("?") ? "&" : "?") + "t=" + Date.now() + "-" + n
+        : url;
     }
-
-    // Radar loop — cache-bust timestamp ensures a fresh GIF on every call.
-    const station = radar.station || prof.radar_station || "";
-    const baseUrl = radar.image_url || "";
-    const stamp = Date.now();
-    const radarUrl = baseUrl ? (baseUrl + (baseUrl.includes("?") ? "&" : "?") + "t=" + stamp) : "";
-
-    const rt = $("radarText");
-    if (rt){
-      const chk = radar.check || {};
-      const ok = (chk.ok === true);
-      const status = (chk.checked_at_utc) ? ` · ${chk.checked_at_utc}` : "";
-      const sfx = (chk.ok === true) ? "OK" : ((chk.ok === false) ? "FAIL" : "—");
-      rt.textContent = (station ? `Station ${station}` : "—") + ` · Radar ${sfx}` + status;
-    }
-    const img = $("radarImg");
-    if (img){
-      img.src = radarUrl;
-    }
+    attempt(1);
   }
 
-  // Force-reload the Windy iframe on a schedule so the model data stays current.
-  // ECMWF runs update every 6 hours; reloading every hour keeps the animation
-  // showing fresh forecast data and the latest radar loop.
-  // Setting wf.src = wf.src forces a reload even when the URL hasn't changed.
+  function setVisualUI(snapshot, forceWindy = false){
+    const windy = (snapshot && snapshot.windy) || {};
+    const radar = (snapshot && snapshot.radar) || {};
+    const prof = (snapshot && snapshot.profile) || {};
+    const src = windy.iframe_src || "";
+    if (forceWindy || src !== currentWindyUrl){
+      currentWindyUrl = src;
+      loadVisualPane("windy", src, "Windy");
+    }
+    const station = radar.station || prof.radar_station || "";
+    loadVisualPane("radar", radar.image_url || "", station ? "Station " + station : "");
+  }
+
   function startWindyTimer(){
-    const msPerReload = 1 * 60 * 60 * 1000; // 1 hour
     window.setInterval(() => {
-      const wf = $("windyFrame");
-      if (wf && wf.getAttribute("src")) {
-        wf.src = wf.getAttribute("src");
-      }
-    }, msPerReload);
+      if (currentWindyUrl) loadVisualPane("windy", currentWindyUrl, "Windy");
+    }, 60 * 60 * 1000);
   }
 
   function setLimitsUI(snapshot){
@@ -1715,7 +1751,7 @@ th, td{
 
   async function loadStatus(){
     const st = await apiGet("/status.json");
-    $("statusText").textContent = st.ok ? `Server OK · active: ${st.active_code || "—"}` : "Server not ready";
+    $("statusText").textContent = st && st.ok ? `Server OK · active: ${st.active_code || "—"}` : "Server not ready";
     if (st && st.active_code) CURRENT_DZ_CODE = st.active_code;
     let buildLabel = null;
     try {
@@ -1744,8 +1780,8 @@ th, td{
     const fieldElev = Number.isFinite(Number(perf.field_elevation_ft))
       ? Number(perf.field_elevation_ft)
       : (Number.isFinite(Number(prof.field_elevation_ft)) ? Number(prof.field_elevation_ft) : null);
-    const altim = Number.isFinite(Number(metar.altim_in_hg)) ? Number(metar.altim_in_hg) : null;
-    const tempC = Number.isFinite(Number(metar.temp_c)) ? Number(metar.temp_c) : null;
+    const altim = metar.ok && metar.altim_in_hg != null && Number.isFinite(Number(metar.altim_in_hg)) ? Number(metar.altim_in_hg) : null;
+    const tempC = metar.ok && metar.temp_c != null && Number.isFinite(Number(metar.temp_c)) ? Number(metar.temp_c) : null;
     const pressureAlt = Number.isFinite(Number(perf.pressure_altitude_ft))
       ? Math.round(Number(perf.pressure_altitude_ft))
       : ((fieldElev != null && altim != null) ? Math.round(fieldElev + ((29.92 - altim) * 1000)) : null);
@@ -1774,125 +1810,154 @@ th, td{
 
   }
 
-  // ── Full snapshot refresh ────────────────────────────────────────────────
-  // Called on: init, DZ change, profile change, save profile, manual button.
-  // Fetches everything and updates all panels including Windy and Radar.
-  // Also resets the DZ/profile dropdowns to match server state.
-  async function refreshSnapshot(reason){
-    const snap = await apiGet("/snapshot.json?reason=" + encodeURIComponent(reason) + "&force=1");
-    if (!snap || !snap.ok){
-      $("goText").textContent = "NO GO";
-      $("goText").className = "big bad";
-      $("reasonBadge").innerHTML = "<strong>Reasons:</strong> " + ((snap && snap.error) || "server unreachable");
-      return false;
+  // ── Weather refresh and retry coordination ───────────────────────────────
+  // The server owns upstream retries. The browser polls only cached results,
+  // so an unrelated refresh or CSC poll cannot restart an exhausted feed.
+  let _lastSnapshot = null;
+  let _refreshEpoch = 0;
+  let _requestSerial = 0;
+  let _appliedSerial = 0;
+  let _pollInFlight = false;
+  let _cachePollFailures = 0;
+  let _refreshPending = false;
+  const _activeRefreshes = new Set();
+
+  function snapshotMatches(snap, epoch){
+    return epoch === _refreshEpoch && (!CURRENT_DZ_CODE || !snap.active_code || snap.active_code === CURRENT_DZ_CODE);
+  }
+
+  function applyWeatherSnapshot(snap, epoch, serial, visuals = false, full = false){
+    if (!snapshotMatches(snap, epoch)) return false;
+    const firstSnapshot = !_lastSnapshot || _lastSnapshot.active_code !== snap.active_code;
+    if (serial >= _appliedSerial){
+      _appliedSerial = serial;
+      _lastSnapshot = snap;
+      _refreshPending = !!(snap.metar?.retry_pending || snap.aloft?.retry_pending);
+      setDecisionUI(snap);
+      setSurfaceUI(snap);
+      setWeatherRiskUI(snap);
+      setAloftUI(snap);
     }
-    setDecisionUI(snap);
-    setSurfaceUI(snap);
-    setWeatherRiskUI(snap);
-    setAloftUI(snap);
-    setVisualUI(snap);
-    setLimitsUI(snap);
-    if (snap.active_code){
-      $("dzSelect").value = snap.active_code;
-      if (snap.active_code !== CURRENT_DZ_CODE){
-        setClockDZ(snap.active_code);
-        flashClock();
+    if (visuals || firstSnapshot) setVisualUI(snap, full);
+    if (full){
+      setLimitsUI(snap);
+      if (snap.active_code){
+        $("dzSelect").value = snap.active_code;
+        if (snap.active_code !== CURRENT_DZ_CODE){
+          setClockDZ(snap.active_code);
+          flashClock();
+        }
       }
-    }
-    if (snap.active_profile_id){
-      $("profileSelect").value = snap.active_profile_id;
+      if (snap.active_profile_id) $("profileSelect").value = snap.active_profile_id;
     }
     return true;
   }
 
-  // ── METAR-only refresh ────────────────────────────────────────────────────
-  // Called by the 5-minute timer. Only re-fetches METAR from the source and
-  // updates the decision/surface/weather panels. Never touches dropdowns,
-  // Windy, or Radar.
-  async function refreshMetar(){
-    const snap = await apiGet("/snapshot.json?reason=metar-timer&force_metar=1");
-    if (!snap || !snap.ok) return;
+  function showSnapshotFailure(error, attempt, epoch, serial){
+    if (epoch !== _refreshEpoch || serial < _appliedSerial) return;
+    _appliedSerial = serial;
+    const sameDZ = _lastSnapshot && _lastSnapshot.active_code === CURRENT_DZ_CODE;
+    const base = sameDZ ? _lastSnapshot : {active_code: CURRENT_DZ_CODE, profile: {}, limits: {}};
+    const failure = {ok: false, error, retry_pending: attempt < MAX_REFRESH_ATTEMPTS,
+                     attempt, max_attempts: MAX_REFRESH_ATTEMPTS};
+    const snap = {...base, metar: {...failure, station: base.profile?.icao}, aloft: {...failure, levels: []}};
+    // Never leave a stale GO decision or stale winds displayed after loss of the API.
+    delete snap.decision;
     setDecisionUI(snap);
     setSurfaceUI(snap);
     setWeatherRiskUI(snap);
-    // Refresh radar every 5 minutes alongside METAR.
-    // Windy only reloads if the src changed (DZ switch); its own timer handles periodic refresh.
-    setVisualUI(snap);
-  }
-
-  // ── Aloft-only refresh ────────────────────────────────────────────────────
-  // Called at the top of each hour. Fetches winds aloft and updates the aloft
-  // and decision panels. Never touches dropdowns, Windy, or Radar.
-  //
-  // If the aloft data comes back failed (snap.aloft.ok === false), it retries
-  // up to MAX_ALOFT_RETRIES times with a ALOFT_RETRY_MS delay between each.
-  // After that it gives up and waits for the next scheduled hourly tick.
-  const MAX_ALOFT_RETRIES = 3;
-  const ALOFT_RETRY_MS    = 10 * 1000; // 10 seconds between retries
-
-  async function refreshAloft(retryCount = 0){
-    const snap = await apiGet("/snapshot.json?reason=aloft-timer&force_aloft=1");
-
-    // Network/server failure — snap is null or snap.ok (the snapshot itself) is false.
-    if (!snap || !snap.ok){
-      if (retryCount < MAX_ALOFT_RETRIES){
-        window.setTimeout(() => refreshAloft(retryCount + 1), ALOFT_RETRY_MS);
-      }
-      return;
-    }
-
-    // Snapshot arrived but aloft data itself failed.
-    if (!snap.aloft || !snap.aloft.ok){
-      setDecisionUI(snap);  // update decision panel so NO-GO reason is shown
-      setAloftUI(snap);     // show the FAIL badge with the error message
-      if (retryCount < MAX_ALOFT_RETRIES){
-        window.setTimeout(() => refreshAloft(retryCount + 1), ALOFT_RETRY_MS);
-      }
-      return;
-    }
-
-    // Success.
-    setDecisionUI(snap);
     setAloftUI(snap);
+    $("reasonBadge").textContent = "Reasons: " + error;
   }
 
-  // ── Background timers ─────────────────────────────────────────────────────
-  // METAR: every 5 minutes (simple interval — no boundary alignment needed).
-  // Aloft: at the next top-of-hour, then every 60 minutes after that.
-  // These are started once at page load and run for the lifetime of the page.
+  async function requestWeatherRefresh(reason, forceParam, full = false){
+    const epoch = _refreshEpoch;
+    const key = epoch + ":" + forceParam;
+    if (_activeRefreshes.has(key)) return false;
+    _activeRefreshes.add(key);
+    const id = Date.now() + "-" + (++_requestSerial);
+    const path = "/snapshot.json?reason=" + encodeURIComponent(reason) + "&" + forceParam + "=1&refresh_id=" + encodeURIComponent(id);
+    try {
+      for (let attempt = 1; attempt <= MAX_REFRESH_ATTEMPTS; attempt++){
+        if (epoch !== _refreshEpoch) return false;
+        const serial = ++_requestSerial;
+        const snap = await apiGet(path);
+        if (epoch !== _refreshEpoch) return false;
+        if (snap && snap.ok){
+          _cachePollFailures = 0;
+          return applyWeatherSnapshot(snap, epoch, serial, full || forceParam === "force_metar", full);
+        }
+        showSnapshotFailure((snap && snap.error) || "server unreachable", attempt, epoch, serial);
+        if (attempt < MAX_REFRESH_ATTEMPTS){
+          await new Promise(resolve => window.setTimeout(resolve, REFRESH_RETRY_MS));
+        }
+      }
+      return false;
+    } finally {
+      _activeRefreshes.delete(key);
+    }
+  }
 
+  async function refreshSnapshot(reason){
+    // Full refresh supersedes any old DZ/profile refresh and its UI retries.
+    ++_refreshEpoch;
+    _refreshPending = false;
+    return requestWeatherRefresh(reason, "force", true);
+  }
+
+  async function refreshMetar(){
+    return requestWeatherRefresh("metar-timer", "force_metar");
+  }
+
+  async function refreshAloft(){
+    return requestWeatherRefresh("aloft-timer", "force_aloft");
+  }
+
+  async function pollWeatherCache(){
+    if (_pollInFlight || _activeRefreshes.size || _cachePollFailures >= MAX_REFRESH_ATTEMPTS) return;
+    const epoch = _refreshEpoch;
+    const serial = ++_requestSerial;
+    _pollInFlight = true;
+    try {
+      const snap = await apiGet("/snapshot.json?cache_only=1");
+      if (epoch !== _refreshEpoch) return;
+      if (snap && snap.ok){
+        _cachePollFailures = 0;
+        applyWeatherSnapshot(snap, epoch, serial);
+      } else if (_refreshPending || _lastSnapshot?.csc_live){
+        ++_cachePollFailures;
+        showSnapshotFailure((snap && snap.error) || "server unreachable", _cachePollFailures, epoch, serial);
+        if (_cachePollFailures >= MAX_REFRESH_ATTEMPTS) _refreshPending = false;
+      }
+    } finally {
+      _pollInFlight = false;
+    }
+  }
+
+  // Independent normal refresh schedules; retry cycles don't shift the timers.
   function startMetarTimer(){
-    window.setInterval(async () => {
-      try { await refreshMetar(); } catch(_) {}
-    }, 5 * 60 * 1000);
+    window.setInterval(() => { refreshMetar().catch(console.error); }, 5 * 60 * 1000);
   }
 
-  // Fast poll for DZs with live station data (e.g. CSC).
-  // Runs every 10 seconds but only fetches when the active snapshot has csc_live data.
-  // Updates only the METAR panel and decision — does not touch aloft.
-  let _lastSnapshot = null;
-  function startCscLiveTimer() {
-    window.setInterval(async () => {
-      try {
-        const snap = await apiGet("/snapshot.json");
-        if (!snap || !snap.ok || !snap.csc_live) return;
-        _lastSnapshot = snap;
-        setMetarUI(snap);
-        setDecisionUI(snap);
-        setDecisionBreakdownUI(snap, computeDecision(snap));
-      } catch(_) {}
+  function startCscLiveTimer(){
+    window.setInterval(() => {
+      if (_lastSnapshot?.csc_live) pollWeatherCache().catch(console.error);
     }, 10 * 1000);
+    window.setInterval(() => {
+      if (_refreshPending) pollWeatherCache().catch(console.error);
+    }, 2000);
   }
 
   function startAloftTimer(){
     const msPerHour = 60 * 60 * 1000;
-    const msUntilNextHour = msPerHour - (Date.now() % msPerHour) + 500;
-    window.setTimeout(async () => {
-      try { await refreshAloft(); } catch(_) {}
-      window.setInterval(async () => {
-        try { await refreshAloft(); } catch(_) {}
-      }, msPerHour);
-    }, msUntilNextHour);
+    function schedule(){
+      const msUntilNextHour = msPerHour - (Date.now() % msPerHour) + 500;
+      window.setTimeout(() => {
+        refreshAloft().catch(console.error);
+        schedule();
+      }, msUntilNextHour);
+    }
+    schedule();
   }
 
   // --- Events ---
@@ -1940,6 +2005,13 @@ th, td{
 
   $("dzSelect").addEventListener("change", async (e) => {
     const newCode = e.target.value;
+    ++_refreshEpoch;
+    _refreshPending = false;
+    ++visualCycles.radar;
+    ++visualCycles.windy;
+    $("radarImg").removeAttribute("src");
+    $("windyFrame").removeAttribute("src");
+    currentWindyUrl = "";
     setClockDZ(newCode);
     flashClock();
     await apiPost("/set_dz", {code: newCode});
@@ -2021,11 +2093,15 @@ th, td{
         CURRENT_DZ_CODE = status.active_code;
       }
       setClockDZ(CURRENT_DZ_CODE || $("dzSelect").value);
-      return await refreshSnapshot("init");
+      // Once the server handshake succeeds, the bounded refresh handles
+      // weather errors; do not restart the full cycle every 15 seconds.
+      await refreshSnapshot("init");
+      return true;
     }
 
     async function attempt(){
-      const ok = await tryConnect();
+      let ok = false;
+      try { ok = await tryConnect(); } catch (err) { console.error(err); }
       if (!ok){
         $("statusText").textContent = "Connecting to server...";
         $("goText").textContent = "NO GO";

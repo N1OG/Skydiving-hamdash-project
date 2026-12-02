@@ -727,11 +727,14 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
     try:
         lat = float(lat)
         lon = float(lon)
+        field_elevation_ft = float(field_elevation_ft)
+        if not all(math.isfinite(x) for x in (lat, lon, field_elevation_ft)):
+            raise ValueError("non-finite coordinates or elevation")
     except Exception:
-        out["error"] = "invalid lat/lon"
+        out["error"] = "invalid lat/lon or field elevation"
         return out
 
-    pressure_levels = [1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 725, 700, 650, 600]
+    pressure_levels = [1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 725, 700, 650, 600, 500, 400]
     base_url = "https://api.open-meteo.com/v1/forecast"
     now_utc = _dt.datetime.now(_dt.timezone.utc)
 
@@ -759,7 +762,7 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
     out["status"] = int(status)
 
     if status != 200 or not isinstance(data, dict):
-        out["error"] = f"fetch failed (HTTP {status})"
+        out["error"] = (f"fetch failed (HTTP {status})" if status != 200 else "invalid Open-Meteo JSON response")
         return out
 
     hourly = data.get("hourly") or {}
@@ -818,6 +821,12 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
         v = hourly.get(key)
         return v if isinstance(v, list) else None
 
+    def _temperature(series: Optional[List[Any]]) -> float:
+        try:
+            return float(series[idx]) if series and idx < len(series) else float("nan")
+        except (TypeError, ValueError):
+            return float("nan")
+
     # Surface anchor
     ws10 = _series("wind_speed_10m")
     wd10 = _series("wind_direction_10m")
@@ -829,8 +838,10 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
             spd = float(ws10[idx])
             direc = float(wd10[idx])
             u, v = _dirspd_to_uv(direc, spd)
-            tf = float(t2[idx]) if (t2 and idx < len(t2)) else float("nan")
-            points.append((0.0, u, v, tf))
+            tf = _temperature(t2)
+            if all(math.isfinite(x) for x in (spd, direc, u, v)) and spd >= 0:
+                # Pressure heights are MSL; anchor the surface at the DZ elevation.
+                points.append((field_elevation_ft, u, v, tf))
         except Exception:
             pass
 
@@ -848,8 +859,10 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
             spd = float(ws[idx])
             direc = float(wd[idx])
             u, v = _dirspd_to_uv(direc, spd)
-            tf = float(tp[idx]) if (tp and idx < len(tp)) else float("nan")
-            points.append((ft, u, v, tf))
+            tf = _temperature(tp)
+            # Ignore model pressure levels below the actual DZ and invalid winds.
+            if ft > field_elevation_ft and spd >= 0 and all(math.isfinite(x) for x in (ft, spd, direc, u, v)):
+                points.append((ft, u, v, tf))
         except Exception:
             continue
 
@@ -858,6 +871,10 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
         return out
 
     points.sort(key=lambda r: r[0])
+    # Do not invent winds by extending the highest available pressure level.
+    if points[0][0] > field_elevation_ft or points[-1][0] < field_elevation_ft + 15000:
+        out["error"] = "incomplete aloft altitude coverage (0–15000 ft AGL)"
+        return out
 
     def _interp(ft_target: float) -> Tuple[float, float, float]:
         # linear interpolate u,v,tempF vs ft
@@ -888,7 +905,7 @@ def fetch_open_meteo_aloft(lat: float, lon: float, field_elevation_ft: float = 0
         u, v, tf = _interp(ft_msl)
         d, s = _uv_to_dirspd(u, v)
         temp_f = None
-        if tf == tf:
+        if math.isfinite(tf):
             temp_f = round(tf, 1)
         levels.append({
             "level_ft": int(ft_agl),   # AGL — what matters for jump planning
@@ -1005,6 +1022,9 @@ STORE = Store(
 
 METAR_TTL_SECONDS = 5 * 60
 ALOFT_TTL_SECONDS = 60 * 60
+# Three retries after the first attempt; independent of browser polling.
+WEATHER_MAX_ATTEMPTS = 4
+WEATHER_RETRY_SECONDS = 10
 _CACHE_LOCK = threading.Lock()
 _METAR_CACHE: Dict[str, Dict[str, Any]] = {}
 _ALOFT_CACHE: Dict[str, Dict[str, Any]] = {}
@@ -1225,36 +1245,87 @@ def _cache_is_fresh(entry: Optional[Dict[str, Any]], ttl_seconds: int) -> bool:
     return age >= 0 and age < ttl_seconds
 
 
-def _cached_metar(icao: str, force: bool = False) -> Dict[str, Any]:
-    key = (icao or "").strip().upper()
+def _weather_cache_get(cache: Dict[str, Dict[str, Any]], key: str, ttl: int,
+                       fetch, failure: Dict[str, Any], force: bool,
+                       cache_only: bool = False, refresh_id: str = "") -> Dict[str, Any]:
+    """Start at most one bounded retry cycle per source/key; never block snapshots.
+
+    Polls report pending or exhausted failures without triggering extra requests.
+    Each explicit scheduled/manual refresh may start a new cycle.
+    """
     with _CACHE_LOCK:
-        entry = _METAR_CACHE.get(key)
-        if not force and _cache_is_fresh(entry, METAR_TTL_SECONDS):
+        entry = cache.get(key)
+        if entry and entry.get("retry_pending"):
             return dict(entry)
-    fresh = fetch_metar_from_aviationweather(key)
-    if isinstance(fresh, dict):
-        with _CACHE_LOCK:
-            _METAR_CACHE[key] = dict(fresh)
-        return fresh
-    return {"ok": False, "station": key, "error": "metar fetch returned invalid payload", "fetched_unix": int(time.time())}
+        if entry and refresh_id and entry.get("refresh_id") == refresh_id:
+            return dict(entry)
+        if entry and not force and _cache_is_fresh(entry, ttl):
+            return dict(entry)
+        if cache_only:
+            return {**failure, "error": "weather missing or stale", "retry_pending": False,
+                    "fetched_unix": int(time.time())}
+        pending = {**failure, "error": "refresh in progress", "retry_pending": True,
+                   "attempt": 1, "max_attempts": WEATHER_MAX_ATTEMPTS,
+                   "refresh_id": refresh_id, "fetched_unix": int(time.time())}
+        cache[key] = pending
 
+    def run():
+        for attempt in range(1, WEATHER_MAX_ATTEMPTS + 1):
+            try:
+                fresh = fetch()
+                if not isinstance(fresh, dict):
+                    raise ValueError("invalid weather payload")
+            except Exception as exc:
+                fresh = {**failure, "error": str(exc)}
+            fresh = dict(fresh)
+            fresh["fetched_unix"] = int(time.time())
+            fresh["attempt"] = attempt
+            fresh["max_attempts"] = WEATHER_MAX_ATTEMPTS
+            fresh["refresh_id"] = refresh_id
+            fresh["retry_pending"] = not fresh.get("ok") and attempt < WEATHER_MAX_ATTEMPTS
+            with _CACHE_LOCK:
+                cache[key] = fresh
+            if fresh.get("ok"):
+                return
+            print(f"Weather refresh {key}: attempt {attempt}/{WEATHER_MAX_ATTEMPTS}: {fresh.get('error')}", file=sys.stderr, flush=True)
+            if fresh["retry_pending"]:
+                time.sleep(WEATHER_RETRY_SECONDS)
 
-def _cached_aloft(lat: Any, lon: Any, field_elevation_ft: float = 0.0, force: bool = False) -> Dict[str, Any]:
     try:
-        key = f"{float(lat):.5f},{float(lon):.5f}"
-    except Exception:
-        return {"ok": False, "source": "Open-Meteo", "error": "invalid lat/lon", "levels": [], "fetched_unix": int(time.time())}
-    with _CACHE_LOCK:
-        entry = _ALOFT_CACHE.get(key)
-        if not force and _cache_is_fresh(entry, ALOFT_TTL_SECONDS):
-            return dict(entry)
-    fresh = fetch_open_meteo_aloft(float(lat), float(lon), field_elevation_ft=float(field_elevation_ft))
-    if isinstance(fresh, dict):
-        fresh.setdefault("fetched_unix", int(time.time()))
+        threading.Thread(target=run, name="weather-refresh", daemon=True).start()
+    except Exception as exc:
         with _CACHE_LOCK:
-            _ALOFT_CACHE[key] = dict(fresh)
-        return fresh
-    return {"ok": False, "source": "Open-Meteo", "error": "aloft fetch returned invalid payload", "levels": [], "fetched_unix": int(time.time())}
+            cache[key] = {**failure, "error": str(exc), "retry_pending": False,
+                          "fetched_unix": int(time.time()), "refresh_id": refresh_id}
+            return dict(cache[key])
+    return dict(pending)
+
+
+def _cached_metar(icao: str, force: bool = False, cache_only: bool = False,
+                  refresh_id: str = "") -> Dict[str, Any]:
+    key = (icao or "").strip().upper()
+    return _weather_cache_get(
+        _METAR_CACHE, key, METAR_TTL_SECONDS,
+        lambda: fetch_metar_from_aviationweather(key),
+        {"ok": False, "station": key, "error": "METAR unavailable"},
+        force, cache_only, refresh_id)
+
+
+def _cached_aloft(lat: Any, lon: Any, field_elevation_ft: float = 0.0, force: bool = False,
+                  cache_only: bool = False, refresh_id: str = "") -> Dict[str, Any]:
+    try:
+        lat, lon, field_elevation_ft = float(lat), float(lon), float(field_elevation_ft)
+        if not all(math.isfinite(x) for x in (lat, lon, field_elevation_ft)):
+            raise ValueError("non-finite coordinate or elevation")
+        # The same coordinates can produce different AGL profiles at different elevations.
+        key = f"{lat:.5f},{lon:.5f},{field_elevation_ft:.2f}"
+    except Exception:
+        return {"ok": False, "source": "Open-Meteo", "error": "invalid lat/lon or field elevation", "levels": [], "fetched_unix": int(time.time())}
+    return _weather_cache_get(
+        _ALOFT_CACHE, key, ALOFT_TTL_SECONDS,
+        lambda: fetch_open_meteo_aloft(lat, lon, field_elevation_ft=field_elevation_ft),
+        {"ok": False, "source": "Open-Meteo", "error": "aloft unavailable", "levels": []},
+        force, cache_only, refresh_id)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1449,8 +1520,14 @@ class Handler(BaseHTTPRequestHandler):
             force_aloft = force_all or _bool_param("force_aloft")
 
             field_elev_ft = float(prof.get("field_elevation_ft") or 0)
-            metar = _cached_metar(str(icao or ""), force=force_metar)
-            aloft = _cached_aloft(lat, lon, field_elevation_ft=field_elev_ft, force=force_aloft) if (dz_ok and lat is not None and lon is not None) else {
+            cache_only = _bool_param("cache_only")
+            refresh_id = str(q.get("refresh_id", [""])[0])[:100]
+            metar = _cached_metar(str(icao or ""), force=force_metar,
+                                  cache_only=cache_only or (force_aloft and not force_metar),
+                                  refresh_id=refresh_id if force_metar else "")
+            aloft = _cached_aloft(lat, lon, field_elevation_ft=field_elev_ft, force=force_aloft,
+                                  cache_only=cache_only or (force_metar and not force_aloft),
+                                  refresh_id=refresh_id if force_aloft else "") if (dz_ok and lat is not None and lon is not None) else {
                 "ok": False, "source": "Open-Meteo", "error": f"incomplete DZ metadata ({', '.join(dz_missing)})", "levels": [], "fetched_unix": int(time.time())
             }
 
