@@ -787,6 +787,27 @@
       2
     ]
   },
+  "skydive-arizona": {
+    "label": "Skydive Arizona",
+    "burble_dz_id": null,
+    "burble_public_url": null,
+    "country": "US",
+    "state": "AZ",
+    "city": "Eloy",
+    "icao": "KP08",
+    "lat": 32.807,
+    "lon": -111.5868,
+    "radar": "KIWA",
+    "radar_station": "KIWA",
+    "notes": "Drop zone at Eloy Municipal Airport (E60).",
+    "name": "Skydive Arizona",
+    "key": "skydive-arizona",
+    "field_elevation_ft": 1511,
+    "metar_note": "Weather from KP08 (Coolidge Municipal), ~11 nm NE — Eloy Municipal (E60) has no METAR",
+    "runways": [
+      2
+    ]
+  },
   "skydive-atlanta": {
     "burble_dz_id": 6673,
     "burble_public_url": "https://dzm.burblesoft.com/jumper_manifest_public?dz_id=6673",
@@ -1447,6 +1468,28 @@
     "metar_note": "Weather from KPHL (Philadelphia International), ~14 nm NW — Cross Keys (17N) has no METAR",
     "runways": [
       9
+    ]
+  },
+  "skydive-phoenix": {
+    "label": "Skydive Phoenix",
+    "burble_dz_id": null,
+    "burble_public_url": null,
+    "country": "US",
+    "state": "AZ",
+    "city": "Maricopa",
+    "icao": "KA39",
+    "lat": 33.085327,
+    "lon": -112.160979,
+    "radar": "KIWA",
+    "radar_station": "KIWA",
+    "notes": "Drop zone at Estrella Sailport (E68).",
+    "name": "Skydive Phoenix",
+    "key": "skydive-phoenix",
+    "field_elevation_ft": 1273,
+    "metar_note": "Weather from KA39 (Ak-Chin Regional), ~13 nm ESE — Estrella Sailport (E68) has no METAR",
+    "runways": [
+      6,
+      7
     ]
   },
   "skydive-puerto-rico": {
